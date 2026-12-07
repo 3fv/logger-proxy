@@ -1,126 +1,195 @@
+// lodash-module: lodash is CommonJS and Node's ESM loader cannot read its named exports, so each function comes from its own module
 import assign from "lodash/assign.js"
+// lodash-module: lodash is CommonJS and Node's ESM loader cannot read its named exports, so each function comes from its own module
 import defaults from "lodash/defaults.js"
+// lodash-module: lodash is CommonJS and Node's ESM loader cannot read its named exports, so each function comes from its own module
 import padStart from "lodash/padStart.js"
-import * as Path from "path"
-import * as Fs from "fs"
-import type { LogRecord } from "../LogRecord"
-import type { Appender } from "../Appender"
+import * as Path from "node:path"
+import * as Fs from "node:fs"
+import type { LogRecord } from "../LogRecord.js"
+import type { Appender } from "../Appender.js"
 import { asOption } from "@3fv/prelude-ts"
-import { Buffer } from "buffer"
+import { Buffer } from "node:buffer"
 import Debug from "debug"
 import Bluebird from "bluebird"
 
-const FsAsync = Fs.promises
+/** The diagnostics of the appender, written through `debug`. */
+const debug = Debug("3fv:logger:FileAppender"),
+  /** The directory of the temp directories the appender creates when it is given no file. */
+  DefaultTempPath = "/tmp",
+  /** The name prefix of the temp directory that holds the default file. */
+  DefaultTempPrefix = "logger-proxy-example",
+  /** The name of the default file. */
+  DefaultFile = "app.log",
+  /** The number of records that may wait to be written. */
+  MaxQueuedRecords = 999,
+  /** The width of the number in the name of an archived file. */
+  ArchiveNumberWidth = 4
 
-const debug = Debug("3fv:logger:FileAppender")
-const osTempDir = process.env.TMP ?? process.env.TEMP ?? "/tmp"
+/**
+ * What a caller sets on a `FileAppender`. Every field is optional.
+ */
+export interface FileAppenderOptions {
+  /** The file to write. Defaults to `app.log` in a new temp directory. */
+  filename?: string
+
+  /** The files rolling keeps, the current one included. Defaults to `5`. */
+  maxFiles?: number
+
+  /** The size in bytes at which rolling starts a new file. Defaults to `-1`, never. */
+  maxSize?: number
+
+  /** Whether the file rolls when it reaches `maxSize`. Defaults to `false`. */
+  enableRolling?: boolean
+
+  /** Write indented JSON. Defaults to `true` outside production. */
+  prettyPrint?: boolean
+
+  /** Not read: records are always written asynchronously. Defaults to `false`. */
+  sync?: boolean
+}
+
+/**
+ * FileAppender Configuration
+ */
+export interface FileAppenderConfig extends Required<FileAppenderOptions> {}
 
 /**
  * The file used when no `filename` is configured, in a new
  * temp directory; only created when an appender needs it,
  * never when the module is merely imported
+ *
+ * @returns the path of the file
  */
-const createDefaultFilename = () =>
-  Path.join(
-    Fs.mkdtempSync(Path.join(osTempDir, "logger-proxy-example")),
-    "app.log"
+function createDefaultFile(): string {
+  return Path.join(
+    Fs.mkdtempSync(
+      Path.join(
+        process.env.TMP ?? process.env.TEMP ?? DefaultTempPath,
+        DefaultTempPrefix
+      )
+    ),
+    DefaultFile
   )
+}
 
-const getDefaultConfig = (): Omit<FileAppenderConfig, "filename"> => ({
-  prettyPrint: process.env.NODE_ENV !== "production",
-  maxSize: -1,
-  maxFiles: 5,
-  enableRolling: false,
-  sync: false
-})
+/**
+ * The options an appender starts with, without a file: `filename` has no
+ * default here because it names a new temp directory, which is only created
+ * for an appender that needs it.
+ */
+export function createFileAppenderDefaultOptions(): FileAppenderOptions {
+  return {
+    prettyPrint: process.env.NODE_ENV !== "production",
+    maxSize: -1,
+    maxFiles: 5,
+    enableRolling: false,
+    sync: false
+  }
+}
 
+/**
+ * The options of an appender with the defaults filled in.
+ *
+ * @param options the caller's options
+ * @returns the resolved options
+ */
 function applyConfigDefaults(options: FileAppenderOptions): FileAppenderConfig {
   return defaults(
-    { ...options, filename: options.filename ?? createDefaultFilename() },
-    getDefaultConfig()
-  )
+    { ...options, filename: options.filename ?? createDefaultFile() },
+    createFileAppenderDefaultOptions()
+  ) as FileAppenderConfig
 }
 
-export interface FileAppenderConfig<Record extends LogRecord = any> {
+/**
+ * Moves a file over another, replacing it; a file that does not exist is skipped.
+ *
+ * @param src the file to move
+ * @param dest the file that takes its place
+ */
+function moveFile(src: string, dest: string): void {
+  if (!Fs.existsSync(src)) {
+    debug(`src does not exist, skipping ${src}`)
+    return
+  }
+
+  debug(`Moving src (${src}) to dest (${dest})`)
+  if (Fs.existsSync(dest)) {
+    Fs.unlinkSync(dest)
+  }
+  Fs.renameSync(src, dest)
+}
+
+/** The mutable state of a file appender. */
+interface FileAppenderState {
+  /** The file the appender writes. */
   filename: string
-
-  /**
-   * For rolling
-   */
-  maxFiles: number
-
-  /**
-   * For rolling
-   */
-  maxSize: number
-
-  enableRolling: boolean
-  prettyPrint: boolean
-  sync: boolean
+  /** The descriptor of the open file. */
+  file: number
+  /** Whether a flush is writing the queue. */
+  flushing: boolean
+  /** The records waiting to be written. */
+  queue: Array<Buffer>
+  /** Whether the file is open. */
+  ready: boolean
+  /** The size of the current file in bytes. */
+  currentSize: number
+  /** The files rolling has archived, the newest first. */
+  archivedFiles: string[]
 }
 
-export type FileAppenderOptions<Record extends LogRecord = any> = Partial<
-  FileAppenderConfig<Record>
->
+/**
+ * Appends the records as JSON lines to a file, and rolls the file by size.
+ */
+// any-boundary: an appender accepts the records of any data type
+export class FileAppender<
+  Record extends LogRecord = any
+> implements Appender<Record> {
+  /** The resolved options of the appender. */
+  readonly config: FileAppenderConfig
 
-export class FileAppender<Record extends LogRecord>
-  implements Appender<Record>
-{
-  readonly config: FileAppenderConfig<Record>
-
-  private readonly state: {
-    filename: string
-    file: number
-    flushing: boolean
-    queue: Array<Buffer>
-    ready: boolean
-    error?: Error
-    currentSize: number
-    archivedFilenames: string[]
-  } = {
-    archivedFilenames: [],
-    filename: undefined,
-    file: undefined,
+  /** The mutable state of the appender. */
+  private readonly state: FileAppenderState = {
+    archivedFiles: [],
+    filename: null,
+    file: null,
     ready: false,
     currentSize: 0,
     flushing: false,
     queue: []
   }
 
-  get enableRolling() {
+  /** Whether the file rolls when it reaches `maxSize`. */
+  get enableRolling(): boolean {
     return this.config.enableRolling
   }
 
-  isReady() {
+  /** Whether the file is open. */
+  isReady(): boolean {
     return this.state.ready
   }
 
   /**
    * Initialize and setup the appender
    *
-   * @returns {FileAppender<Record>}
+   * @returns this appender
    */
   setup(): FileAppender<Record> {
     const { state } = this
-    if (!!state.ready) {
+    if (state.ready) {
       return this
     }
 
     try {
-      const { filename } = this
-      const file = Fs.openSync(filename, "a")
-
       assign(state, {
-        filename,
-        file,
+        file: Fs.openSync(this.filename, "a"),
         ready: true
       })
 
       return this
     } catch (err) {
       assign(state, {
-        error: err,
-        file: undefined,
+        file: null,
         ready: false
       })
       throw err
@@ -132,12 +201,10 @@ export class FileAppender<Record extends LogRecord>
    * DO NOT USE
    *
    * This should all be async, but i was in a rush :(
-   *
-   * @returns
    */
-  rollFile() {
-    const { state, config } = this
-    let { file, filename, archivedFilenames } = state
+  rollFile(): void {
+    const { state, config } = this,
+      { file, filename, archivedFiles } = state
     if (!this.isReady() || !file) {
       debug(`Can not roll file before ready`)
       return
@@ -147,35 +214,23 @@ export class FileAppender<Record extends LogRecord>
       return
     }
 
-    const fileCount = archivedFilenames.length + 1
+    const fileCount = archivedFiles.length + 1
     if (config.maxFiles < 1 || fileCount < config.maxFiles) {
-      archivedFilenames.push(
-        filename + "." + padStart(fileCount.toString(10), 4, "0")
+      archivedFiles.push(
+        filename +
+          "." +
+          padStart(fileCount.toString(10), ArchiveNumberWidth, "0")
       )
     }
     Fs.fdatasyncSync(file)
     Fs.closeSync(file)
-    file = state.file = undefined
-    const filenames = [filename, ...archivedFilenames]
+    state.file = null
+    const files = [filename, ...archivedFiles]
 
-    let dest: string = filenames.pop()
-    while (filenames.length) {
-      let src = filenames.pop()
-      if (!Fs.existsSync(src)) {
-        debug(`src does not exist, skipping ${src}`)
-      } else {
-        debug(`Moving src (${src}) to dest (${dest})`)
-        if (Fs.existsSync(dest)) {
-          Fs.unlinkSync(dest)
-        }
-        Fs.renameSync(src, dest)
-        // if (src === filename) {
-        //   Fs.copyFileSync(src, dest)
-        //   Fs.truncateSync(src, 0)
-        // } else {
-        //   Fs.renameSync(src, dest)
-        // }
-      }
+    let dest = files.pop()
+    while (files.length) {
+      const src = files.pop()
+      moveFile(src, dest)
       dest = src
     }
 
@@ -189,39 +244,43 @@ export class FileAppender<Record extends LogRecord>
    * Write every queued record, then close the file;
    * records appended after `close()` are not written
    *
-   * @returns {Promise<void>}
+   * @returns a promise resolved once the file is closed
    */
   async close(): Promise<void> {
     await this.flush()
     const { state } = this
     asOption(state.file).map(Fs.closeSync)
     assign(state, {
-      file: undefined,
+      file: null,
       ready: false
     })
   }
 
-  get queue() {
+  /** The records waiting to be written. */
+  get queue(): Array<Buffer> {
     return this.state.queue
   }
 
-  get file() {
+  /** The descriptor of the open file, none when it is closed. */
+  get file(): number {
     return this.state.file
   }
 
-  get flushing() {
+  /** Whether a flush is writing the queue. */
+  get flushing(): boolean {
     return this.state.flushing
   }
 
-  get filename() {
-    return (this.state.filename = this.state.filename ?? this.config.filename)
+  /** The file the appender writes. */
+  get filename(): string {
+    return this.state.filename
   }
 
   /**
    * The flush in progress, if any; flushes are serialized,
    * a single one drains the queue at any time
    */
-  private flushPromise: Promise<void> = undefined
+  private flushPromise: Promise<void> = null
 
   /**
    * Write every queued record to the file, in the order appended
@@ -230,15 +289,15 @@ export class FileAppender<Record extends LogRecord>
    *   appended while flushing are written before it resolves
    */
   flush(): Promise<void> {
-    if (!this.flushPromise) {
-      this.flushPromise = this.drainQueue().finally(() => {
-        this.flushPromise = undefined
-        if (this.queue.length) {
-          this.flush()
-        }
-      })
+    if (this.flushPromise) {
+      return this.flushPromise
     }
-    return this.flushPromise
+
+    const draining = this.drainQueue()
+    if (this.flushing) {
+      this.flushPromise = draining
+    }
+    return draining
   }
 
   /**
@@ -252,13 +311,11 @@ export class FileAppender<Record extends LogRecord>
         // READ `file` EACH TIME, ROLLING REPLACES IT
         const { file } = this
         if (!file) {
-          throw Error(`${this.filename} was not opened properly`)
+          throw new Error(`${this.filename} was not opened properly`)
         }
-        const buf: Buffer = this.queue.shift()
+        const buf = this.queue.shift()
 
-        await Bluebird.fromCallback((cb) =>
-          Fs.appendFile(file, buf, "utf-8", cb)
-        )
+        await Bluebird.fromCallback(cb => Fs.appendFile(file, buf, "utf-8", cb))
 
         state.currentSize += buf.byteLength
 
@@ -271,19 +328,20 @@ export class FileAppender<Record extends LogRecord>
       console.error(`Failed to append file ${this.filename}`, err)
     } finally {
       state.flushing = false
+      this.flushPromise = null
     }
   }
 
   /**
    * Handle log records, transform, push to ES
    *
-   * @param record
+   * @param record the record to write
    */
   append(record: Record): void {
     try {
-      const { queue, filename } = this.state
-      const count = queue.length
-      if (count > 999) {
+      const { queue, filename } = this.state,
+        count = queue.length
+      if (count > MaxQueuedRecords) {
         debug(
           `Too many log records (${count}) are in the queue without the file (${filename}) opening, skipping %O`,
           record
@@ -302,10 +360,9 @@ export class FileAppender<Record extends LogRecord>
   }
 
   /**
-   *
-   * @param {Partial<FileAppenderOptions<Record>>} options
+   * @param options the options of the appender
    */
-  constructor(options: Partial<FileAppenderOptions<Record>> = {}) {
+  constructor(options: FileAppenderOptions = {}) {
     this.config = applyConfigDefaults(options)
 
     assign(this.state, {
@@ -314,6 +371,5 @@ export class FileAppender<Record extends LogRecord>
 
     this.setup()
     debug(`File appender is ready, logging to ${this.state.filename}`)
-    //      return this
   }
 }

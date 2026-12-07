@@ -1,26 +1,26 @@
 {
   "name": "@3fv/logger-proxy",
   "version": "1.0.73",
-  "packageManager": "pnpm@12.15.0",
+  "packageManager": "pnpm@12.26.0",
   "description": "A logger proxy to enable hot swapping backends",
   "main": "./lib/cjs/index.js",
-  "module": "./lib/mjs/index.js",
-  "types": "./lib/mjs/index.d.ts",
+  "module": "./lib/esm/index.js",
+  "types": "./lib/cjs/index.d.ts",
   "exports": {
     ".": {
       "import": {
-        "types": "./lib/mjs/index.d.ts",
-        "default": "./lib/mjs/index.js"
+        "types": "./lib/esm/index.d.ts",
+        "default": "./lib/esm/index.js"
       },
       "require": {
-        "types": "./lib/cjs/index-node.d.ts",
-        "default": "./lib/cjs/index-node.js"
+        "types": "./lib/cjs/indexNode.d.ts",
+        "default": "./lib/cjs/indexNode.js"
       }
     },
     "./context/providers/node": {
       "import": {
-        "types": "./lib/mjs/context/providers/node/index.d.ts",
-        "default": "./lib/mjs/context/providers/node/index.js"
+        "types": "./lib/esm/context/providers/node/index.d.ts",
+        "default": "./lib/esm/context/providers/node/index.js"
       },
       "require": {
         "types": "./lib/cjs/context/providers/node/index.d.ts",
@@ -29,8 +29,8 @@
     },
     "./appenders/FileAppender.js": {
       "import": {
-        "types": "./lib/mjs/appenders/FileAppender.d.ts",
-        "default": "./lib/mjs/appenders/FileAppender.js"
+        "types": "./lib/esm/appenders/FileAppender.d.ts",
+        "default": "./lib/esm/appenders/FileAppender.js"
       },
       "require": {
         "types": "./lib/cjs/appenders/FileAppender.d.ts",
@@ -40,12 +40,33 @@
   },
   "scripts": {
     "build": "node ./scripts/build.mjs",
-    "build:watch": "pnpm run build --watch",
-    "test": "jest",
-    "test:watch": "jest --watchAll --no-cache",
-    "test:dev": "run-s build && run-p test:watch build:watch",
-    "preversion": "pnpm build && pnpm test",
-    "release": "gh workflow run release.yml --ref master -f bump=patch"
+    "build:watch": "node ./scripts/build.mjs --watch",
+    "clean": "node ./scripts/standard/clean.mjs",
+    "generate": "node ./scripts/standard/generate.mjs",
+    "typecheck": "tsc -b && tsc -p tests/tsconfig.json && tsc -p examples/tsconfig.json",
+    "lint": "eslint . --max-warnings 0",
+    "lint:fix": "eslint . --fix",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "test": "run-s clean build generate test:jest",
+    "test:jest": "NODE_OPTIONS=--experimental-vm-modules jest",
+    "test:coverage": "run-s clean build generate test:jest:coverage test:jest:other",
+    "test:jest:coverage": "NODE_OPTIONS=--experimental-vm-modules jest --coverage --selectProjects unit",
+    "test:jest:other": "NODE_OPTIONS=--experimental-vm-modules jest --selectProjects esm lint standard",
+    "test:watch": "NODE_OPTIONS=--experimental-vm-modules jest --watch",
+    "dev": "run-p build:watch test:watch",
+    "pack:check": "node ./scripts/standard/pack-check.mjs",
+    "api:snapshot": "node ./scripts/standard/api.mjs snapshot",
+    "api:check": "node ./scripts/standard/api.mjs check",
+    "lockfile:registry": "LINK_SIBLING_PACKAGES=0 pnpm install --lockfile-only",
+    "lockfile:verify": "node ./scripts/standard/check-lockfile-links.mjs",
+    "standard:sync": "node ./scripts/standard/sync.mjs",
+    "standard:verify": "node ./scripts/standard/verify.mjs",
+    "standard:verify-siblings": "node ./scripts/standard/verify-siblings.mjs",
+    "check": "run-s format:check lint clean build generate typecheck test:jest:coverage test:jest:other pack:check standard:verify api:check",
+    "release": "gh workflow run release.yml --ref master -f bump=patch",
+    "release:minor": "gh workflow run release.yml --ref master -f bump=minor",
+    "release:major": "gh workflow run release.yml --ref master -f bump=major"
   },
   "publishConfig": {
     "access": "public"
@@ -60,12 +81,11 @@
     "proxy"
   ],
   "files": [
-    "lib",
-    "!lib/**/*.spec.*",
-    "!lib/**/*.tsbuildinfo",
+    "lib/cjs",
+    "lib/esm",
     "src",
-    "!src/**/*.spec.ts",
-    "README.md"
+    "README.md",
+    "CHANGELOG.md"
   ],
   "author": "Jonathan Glanz",
   "license": "MIT",
@@ -74,37 +94,36 @@
   },
   "homepage": "https://github.com/3fv/logger-proxy#readme",
   "dependencies": {
-    "@3fv/deferred": "^1.2.17",
-    "@3fv/guard": "^1.4.41",
-    "@3fv/prelude-ts": "^0.8.45",
+    "@3fv/deferred": "^2.0.0",
+    "@3fv/guard": "^2.0.0",
+    "@3fv/prelude-ts": "^1.1.0",
     "bluebird": "^3.7.2",
-    "chalk": "^5.3.0",
     "debug": "^4.3.6",
     "lodash": "^4.17.21"
   },
   "devDependencies": {
-    "@faker-js/faker": "^8.4.1",
+    "@arethetypeswrong/cli": "^0.18.5",
+    "@eslint/js": "^10.0.1",
+    "@jest/globals": "^30.5.2",
+    "@swc/core": "^1.16.30",
+    "@swc/jest": "^0.2.39",
     "@types/bluebird": "^3.5.42",
-    "@types/chalk": "^2.2.0",
     "@types/debug": "^4.1.12",
-    "@types/jest": "^30.0.0",
-    "@types/lodash": "^4.17.7",
-    "@types/node": "^22.4.0",
-    "@types/shelljs": "^0.8.15",
-    "cross-env": "^7.0.3",
-    "electron": "^30",
-    "fs-extra": "^11.4.1",
+    "@types/lodash": "^4.17.28",
+    "@types/node": "^26.6.11",
+    "@types/shelljs": "^0.10.0",
+    "eslint": "^10.16.0",
+    "eslint-config-prettier": "^10.1.9",
     "jest": "^30.5.2",
+    "jscpd": "^5.4.3",
     "lodash": "^4.17.21",
-    "npm-run-all": "^4.1.5",
-    "prettier": "^3.3.3",
-    "semver": "^7.6.3",
-    "shelljs": "^0.8.5",
-    "source-map-support": "^0.5.21",
-    "supports-color": "^9.4.0",
-    "ts-jest": "^29.4.15",
-    "ts-node": "^10.9.2",
-    "typescript": "^6.0.3",
-    "zx": "^8.1.4"
+    "npm-run-all2": "^9.1.0",
+    "prettier": "^3.10.2",
+    "shelljs": "^0.10.0",
+    "supports-color": "^11.0.0",
+    "ts-pattern": "^5.9.2",
+    "typescript": "~6.0.3",
+    "typescript-eslint": "^8.74.0",
+    "zx": "^8.8.5"
   }
 }

@@ -1,6 +1,9 @@
-import { LogRecord } from "./LogRecord.js"
+import type { LogRecord } from "./LogRecord.js"
 
+/** A destination for log records. */
+// any-boundary: an appender accepts the records of any data type
 export interface Appender<Record extends LogRecord = any> {
+  /** Writes one record. */
   append(record: Record): void
 
   /**
