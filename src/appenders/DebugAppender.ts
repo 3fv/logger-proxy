@@ -1,84 +1,88 @@
-import type { LogRecord } from "../LogRecord"
-import type { Appender } from "../Appender"
-import type { LevelKind } from "../Level"
+import type { LogRecord } from "../LogRecord.js"
+import type { Appender } from "../Appender.js"
 import Debug from "debug"
 import {
-  ConsoleAppender, ConsoleAppenderConfig, kDefaultConsoleAppenderConfig
+  ConsoleAppender,
+  createConsoleAppenderDefaultOptions
 } from "./ConsoleAppender.js"
-import type { Formatter } from "../Formatter"
+import type {
+  ConsoleAppenderConfig,
+  ConsoleAppenderOptions
+} from "./ConsoleAppender.js"
+import type { Formatter } from "../Formatter.js"
+// lodash-module: lodash is CommonJS and Node's ESM loader cannot read its named exports, so each function comes from its own module
 import isEmpty from "lodash/isEmpty.js"
+// lodash-module: lodash is CommonJS and Node's ESM loader cannot read its named exports, so each function comes from its own module
 import negate from "lodash/negate.js"
 
-
-// let chalk: any = null
-// if (
-//   typeof process !== "undefined" &&
-//   (process as any).type !== "renderer" &&
-//   (process as any).browser !== true
-// ) {
-//   chalk = require("chalk")
-// }
-
-const useColors = false//!!chalk
-
-const makeColorFn = (fn: (chalk: any, s: string) => string) => {
-  // if (!useColors) {
-  //   return (s: string) => s
-  // }
-  //
-  // return (s: string) => fn(chalk, s)
-  return (s: string) => s
-}
-
-const colorFns: Record<LevelKind, (s: string) => string> = {
-  debug: makeColorFn((c, s) => c.green(s)),
-  error: makeColorFn((c, s) => c.red(s)),
-  fatal: makeColorFn((c, s) => c.bgRed.black(s)),
-  info: makeColorFn((c, s) => c.blue(s)),
-  trace: makeColorFn((c, s) => c.gray(s)),
-  warn: makeColorFn((c, s) => c.yellow(s))
+/**
+ * What a caller sets on a `DebugAppender`. Every field is optional.
+ */
+export interface DebugAppenderOptions extends ConsoleAppenderOptions {
+  /** Leave the date out of the prefix of a line. Defaults to `false`. */
+  hideDate?: boolean
+  /** Write the time of day instead of the ISO date. Defaults to `true`. */
+  timeOnly?: boolean
+  /** Also write each line to the console. Defaults to `false`. */
+  useConsole?: boolean
+  /** Write each line through `debug`, to its output. Defaults to `true`. */
+  useStdout?: boolean
+  /** The namespace the category is added to. Defaults to none. */
+  categoryPrefix?: string
 }
 
 /**
  * DebugAppender Configuration
  */
-export interface DebugAppenderConfig extends ConsoleAppenderConfig {
-  hideDate: boolean
-  timeOnly: boolean
-  useConsole: boolean
-  useStdout: boolean
-  categoryPrefix: string
+export interface DebugAppenderConfig
+  extends ConsoleAppenderConfig, Required<DebugAppenderOptions> {}
+
+/** A `debug` instance with the timestamps of its previous call. */
+interface TimedDebugger extends Debug.Debugger {
+  /** The time of the call before the previous one. */
+  prev: number
+  /** The time of the current call. */
+  curr: number
+  /** The time of the previous call. */
+  prevTime: number
 }
 
-/**
- * Partial of config, used for shortening instead of Partial<...>
- */
-export type DebugAppenderOptions = Partial<DebugAppenderConfig>
-
+/** The `debug` instances by category. */
 const debuggers = new Map<string, Debug.Debugger>()
 
-//const debugAppPrefix = "app"
-
-function getDebug({categoryPrefix}: DebugAppenderConfig, cat: string) {
-  let debug = debuggers.get(cat)
+/**
+ * The `debug` instance of a category, created on first use.
+ *
+ * @param config the configuration of the appender
+ * @param category the category of the record
+ * @returns the instance
+ */
+function getDebug({ categoryPrefix }: DebugAppenderConfig, category: string) {
+  let debug = debuggers.get(category)
   if (!debug) {
-    debug = Debug([categoryPrefix, cat].filter(negate(isEmpty)).join(":"))
-    debuggers.set(cat, debug)
+    debug = Debug([categoryPrefix, category].filter(negate(isEmpty)).join(":"))
+    debuggers.set(category, debug)
   }
 
   return debug
 }
 
-// const timeFormatter = new Intl.DateTimeFormat('en-US', {
-//   timeStyle: "short"
-// })
+/**
+ * Context for using `debugFormatter`
+ */
+export interface DebugFormatterContext {
+  /** The configuration of the appender. */
+  config: DebugAppenderConfig
+  /** The `debug` instance of the category. */
+  debug: Debug.Debugger
+}
 
 /**
  *
  * Get ISO date if `hideDate !== true`
  *
- * @param {DebugFormatterContext}
- * @returns
+ * @param context the context of the formatter
+ * @returns the date, the time of day with `timeOnly`, empty with `hideDate`
  */
 function getDate({ config }: DebugFormatterContext) {
   if (config.hideDate) {
@@ -97,53 +101,42 @@ function getDate({ config }: DebugFormatterContext) {
  *
  * Formats args for output, directly based on Debug.formatArgs
  *
- * @param {DebugFormatterContext} context
- * @param {any[]} args
+ * @param context the context of the formatter
+ * @param record the record that is formatted
+ * @param args the arguments, whose first one gets the prefix
  */
+// any-boundary: log arguments are whatever the caller passes
 function formatArgs(
   context: DebugFormatterContext,
   record: LogRecord,
   args: any[]
 ) {
-  const { debug } = context
-  const { namespace: name } = debug as any
-
-  const prefix = colorFns[record.level](
-    [
+  const { debug } = context,
+    prefix = [
       getDate(context),
       Debug.humanize(debug.diff),
       `(` + record.level.toUpperCase() + `)`,
-      `[${name}]`
+      `[${debug.namespace}]`
     ]
       .filter(negate(isEmpty))
       .join(" ")
-  )
-  const msg = [prefix, args[0]].filter(negate(isEmpty)).join(" ")
 
-  args[0] = msg
-}
-
-/**
- * Context for using `debugFormatter`
- */
-export type DebugFormatterContext = {
-  config: DebugAppenderConfig
-  debug: Debug.Debugger
+  args[0] = [prefix, args[0]].filter(negate(isEmpty)).join(" ")
 }
 
 /**
  * Uses `debug` package for logging, very useful
  *
- * @param {LogRecord} record to format
- * @param {DebugFormatterContext} context for this formatter
- * @returns
+ * @param record the record to format
+ * @param context the context for this formatter
+ * @returns the arguments to hand to `debug`
  */
+// any-boundary: a formatter's output is whatever it hands to the console
 export const debugFormatter: Formatter<Array<any>, DebugFormatterContext> = (
   record,
   { debug, config }
 ): any[] => {
-  const { level, message, data, args: argsIn, category, timestamp } = record
-  const args = [message, ...argsIn]
+  const args = [record.message, ...record.args]
   args[0] = Debug.coerce(args[0])
 
   if (typeof args[0] !== "string") {
@@ -176,76 +169,68 @@ export const debugFormatter: Formatter<Array<any>, DebugFormatterContext> = (
 
   return args
 }
-// [
-//   `[${category}]  (${level})  ${message}`,
-//   ...(Array.isArray(args) ? args : [args])
-// ]
 
 /**
- * Default console config
- * @type {DebugAppenderConfig}
+ * Default debug appender config
  */
-const defaultConfig: DebugAppenderConfig = {
-  hideDate: false,
-  timeOnly: true,
-  useConsole: false,
-  useStdout: true,
-  categoryPrefix: null,
-  ...kDefaultConsoleAppenderConfig,
-  formatter: debugFormatter
+export function createDebugAppenderDefaultOptions(): DebugAppenderConfig {
+  return {
+    ...createConsoleAppenderDefaultOptions(),
+    hideDate: false,
+    timeOnly: true,
+    useConsole: false,
+    useStdout: true,
+    categoryPrefix: null,
+    formatter: debugFormatter
+  }
 }
+
 /**
  * Debug appender, the simple default appender used
  * everywhere OOB
  */
-export class DebugAppender<Record extends LogRecord>
+// any-boundary: an appender accepts the records of any data type
+export class DebugAppender<Record extends LogRecord = any>
   extends ConsoleAppender<Record>
   implements Appender<Record>
 {
-  readonly config: DebugAppenderConfig
-
+  /** The resolved options of the appender. */
+  declare readonly config: DebugAppenderConfig
 
   /**
    * Handle log records, transform, push to ES
    *
-   * @param record
+   * @param record the record to write
    */
   append(record: Record): void {
-    const { level, message, args: argsIn, category } = record
+    const debug = getDebug(this.config, record.category) as TimedDebugger,
+      { prevTime } = debug,
+      curr = Number(new Date())
 
-    // if (!this.levels.includes(level)) {
-    //   super.append(record)
-    //   return
-    // }
-
-    const debug = getDebug(this.config, category) as any
-    let prevTime = debug.prevTime
     // Set `diff` timestamp
-    const curr = Number(new Date())
-    const ms = curr - (prevTime || curr)
-    debug.diff = ms
+    debug.diff = curr - (prevTime || curr)
     debug.prev = prevTime
     debug.curr = curr
     debug.prevTime = curr
-    const logFn = debug.log || Debug.log
-    const args = debugFormatter!(record, { debug, config: this.config })
-    
+
+    const args = debugFormatter(record, { debug, config: this.config })
+
     if (this.config.useConsole) {
-      super.write(level, ...args)
+      super.write(record.level, ...args)
     }
 
     if (this.config.useStdout) {
-      logFn.apply(debug, args) 
+      Debug.log.apply(debug, args)
     }
   }
 
   /**
-   *
-   * @param {Partial<DebugAppenderOptions>} options
+   * @param options the options of the appender
    */
-  constructor(options: Partial<Omit<DebugAppenderOptions, "formatter">> = {}) {
+  // type-refinement: the appender always formats with debugFormatter, so its constructor takes no formatter
+  constructor(options: Omit<DebugAppenderOptions, "formatter"> = {}) {
     super({
-      ...defaultConfig,
+      ...createDebugAppenderDefaultOptions(),
       ...options,
       formatter: debugFormatter
     })

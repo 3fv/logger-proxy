@@ -1,60 +1,88 @@
 import { isNumber, isObject, isString } from "@3fv/guard"
 import { asOption, Option } from "@3fv/prelude-ts"
-import flatten from "lodash/flatten.js"
+// lodash-module: lodash is CommonJS and Node's ESM loader cannot read its named exports, so each function comes from its own module
 import isEmpty from "lodash/isEmpty.js"
-import min from "lodash/min.js"
+// lodash-module: lodash is CommonJS and Node's ESM loader cannot read its named exports, so each function comes from its own module
 import negate from "lodash/negate.js"
-import type { Appender } from "./Appender"
+import type { Appender } from "./Appender.js"
 import { ConsoleAppender } from "./appenders/ConsoleAppender.js"
 import { Level, LevelKind, LevelThresholds } from "./Level.js"
-import { Logger, LoggerOptions } from "./Logger.js"
-import type { LogRecord } from "./LogRecord"
+import { Logger } from "./Logger.js"
+import type { LoggerOptions } from "./Logger.js"
+import type { LogRecord } from "./LogRecord.js"
 import { LogContext, LogContextContainer } from "./context/index.js"
-import flow from "lodash/fp/flow.js"
-import get from "lodash/fp/get.js"
-import nth from "lodash/fp/nth.js"
 
+/** What a threshold override matches: a category pattern, or a category. */
 export type CategoryMatch = RegExp | string
 
+/** A level for the categories a pattern or a category matches. */
 export type ThresholdOverride = [match: CategoryMatch, level: LevelKind]
 
-export interface LoggingManagerState<Record extends LogRecord> {
-  rootLevel: LevelKind
-  appenders: Array<Appender<Record>>
-  thresholdOverrides: Array<ThresholdOverride>
+/** What a caller sets on the `LoggingManager`. Every field is optional. */
+export interface LoggingManagerOptions<Record extends LogRecord> {
+  /** The level below which records are dropped. Defaults to `info`. */
+  rootLevel?: LevelKind
+  /** The appenders that receive every record. Defaults to a `ConsoleAppender`. */
+  appenders?: Array<Appender<Record>>
+  /** The categories with a level of their own. Defaults to `DEBUG_PATTERNS`. */
+  thresholdOverrides?: Array<ThresholdOverride>
 }
 
-export type LoggingManagerOptions<Record extends LogRecord> = Partial<
-  LoggingManagerState<Record>
->
+/** The resolved manager options: every field present. */
+export interface LoggingManagerConfig<
+  Record extends LogRecord
+> extends Required<LoggingManagerOptions<Record>> {}
 
-function parseThresholdOverridePatterns(
-  value: string,
-  level: LevelKind = "debug"
-): ThresholdOverride[] {
+/** The mutable state of a logging manager. */
+export interface LoggingManagerState<
+  Record extends LogRecord
+> extends LoggingManagerConfig<Record> {}
+
+/** The separator of the patterns in the `DEBUG_PATTERNS` environment variable. */
+const DebugPatternsSeparator = ","
+
+/**
+ * The threshold overrides of a list of patterns.
+ *
+ * @param value the patterns, separated by commas
+ * @returns an override to `debug` for each pattern
+ */
+function parseThresholdOverridePatterns(value: string): ThresholdOverride[] {
   return value
-    .split(",")
-    .map((s) => [new RegExp(s), level] as ThresholdOverride)
+    .split(DebugPatternsSeparator)
+    .map((pattern): ThresholdOverride => [new RegExp(pattern), Level.debug])
 }
 
-export const kEnvThresholdOverrides = asOption(typeof process !== "undefined" && process.env.DEBUG_PATTERNS)
-  .filter(negate(isEmpty))
-  .map(parseThresholdOverridePatterns)
-  .getOrElse([])
+/**
+ * The options a logging manager starts with: the `info` level, no appenders
+ * and the threshold overrides listed in the `DEBUG_PATTERNS` environment
+ * variable, none where it is empty or the host has no `process`.
+ */
+export function createLoggingManagerDefaultOptions(): LoggingManagerConfig<LogRecord> {
+  return {
+    appenders: [],
+    rootLevel: Level.info,
+    thresholdOverrides: Option.try(() => process.env.DEBUG_PATTERNS)
+      .filter(negate(isEmpty))
+      .map(parseThresholdOverridePatterns)
+      .getOrElse([])
+  }
+}
 
 /**
  * Logging manager
  */
+// any-boundary: a manager serves the records of any data type
 export class LoggingManager<Record extends LogRecord = any> {
+  /** The loggers by category. */
   private readonly loggers = new Map<string, Logger>()
 
-  private readonly state: LoggingManagerState<Record> = {
-    appenders: [],
-    rootLevel: Level.info,
-    thresholdOverrides: kEnvThresholdOverrides
-  }
+  /** The mutable state of the manager. */
+  private readonly state: LoggingManagerState<Record> =
+    createLoggingManagerDefaultOptions()
 
-  get rootLevel() {
+  /** The level below which records are dropped. */
+  get rootLevel(): LevelKind {
     return this.state.rootLevel
   }
 
@@ -62,40 +90,41 @@ export class LoggingManager<Record extends LogRecord = any> {
     this.state.rootLevel = newRootLevel
   }
 
-  get rootThreshold() {
+  /** The threshold of the root level. */
+  get rootThreshold(): number {
     return LevelThresholds[this.rootLevel]
   }
 
   /**
-   * Get the current handler
+   * Get the current appenders: a `ConsoleAppender` is added when there are none.
    *
-   * @returns {Appender<Record>}
+   * @returns the appenders
    */
   get appenders(): Array<Appender<Record>> {
     return asOption(this.state.appenders)
-      .filter((appenders) => appenders.length > 0)
+      .filter(appenders => appenders.length > 0)
       .getOrCall(() => {
         this.state.appenders.push(new ConsoleAppender())
         return this.state.appenders
       })
   }
-  
+
   /**
    * Global threshold overrides
    */
-  get thresholdOverrides() {
+  get thresholdOverrides(): Array<ThresholdOverride> {
     return this.state.thresholdOverrides
   }
-  
+
   /**
    * Update the overrides
    *
-   * @param newOverrides
+   * @param newOverrides the overrides that replace the current ones
    */
-  set thresholdOverrides(newOverrides:ThresholdOverride[]) {
+  set thresholdOverrides(newOverrides: ThresholdOverride[]) {
     this.state.thresholdOverrides = newOverrides
   }
-  
+
   /**
    * Flush every appender which buffers records (`Appender.flush`),
    * await it before the process exits so the last records are written
@@ -103,54 +132,67 @@ export class LoggingManager<Record extends LogRecord = any> {
    * @returns a promise resolved once every appender has flushed
    */
   async flush(): Promise<void> {
-    await Promise.all(
-      this.state.appenders.map((appender) => appender.flush?.())
-    )
+    await Promise.all(this.state.appenders.map(appender => appender.flush?.()))
   }
 
   /**
    * Set global appenders
    *
-   * @param {Array<Appender<Record>>} newAppenders
+   * @param newAppenders the appenders that replace the current ones
+   * @returns this manager
    */
   setAppenders(...newAppenders: Array<Appender<Record> | Appender<Record>[]>) {
     // WE MUTATE DO TO THE LIKELIHOOD OF SOMEONE HOLDING A REF TO THE ARRAY,
     // CONVERT TO OBSERVABLE AT SOME POINT
     const persistentAppenders = this.state.appenders
     persistentAppenders.length = 0
-    persistentAppenders.push(...flatten(newAppenders))
+    persistentAppenders.push(...newAppenders.flat())
 
     return this
   }
-  
+
   /**
    * Add one or more appenders to existing appender set
    *
-   * @param {Appender<Record> | Appender<Record>[]} newAppenders
-   * @returns {this<Record>}
+   * @param newAppenders the appenders to add
+   * @returns this manager
    */
-  addAppenders(...newAppenders: Array<Appender<Record> | Appender<Record>[]>): this {
-    this.state.appenders.push(...flatten(newAppenders))
+  addAppenders(
+    ...newAppenders: Array<Appender<Record> | Appender<Record>[]>
+  ): this {
+    this.state.appenders.push(...newAppenders.flat())
     return this
   }
-  
+
   /**
    * Clear threshold overrides
    *
-   * @returns {this<Record>}
+   * @returns this manager
    */
   clearThresholdOverrides(): this {
     this.state.thresholdOverrides.length = 0
     return this
   }
 
-  setThresholdOverrides(...overrides: Array<ThresholdOverride>) {
+  /**
+   * Replace the threshold overrides.
+   *
+   * @param overrides the overrides that replace the current ones
+   * @returns this manager
+   */
+  setThresholdOverrides(...overrides: Array<ThresholdOverride>): this {
     this.state.thresholdOverrides.length = 0
     this.state.thresholdOverrides.push(...overrides)
     return this
   }
 
-  addThresholdOverrides(...overrides: Array<ThresholdOverride>) {
+  /**
+   * Add threshold overrides to the current ones.
+   *
+   * @param overrides the overrides to add
+   * @returns this manager
+   */
+  addThresholdOverrides(...overrides: Array<ThresholdOverride>): this {
     this.state.thresholdOverrides.push(...overrides)
     return this
   }
@@ -158,8 +200,8 @@ export class LoggingManager<Record extends LogRecord = any> {
   /**
    * Get applicable current contexts
    *
-   * @param {string} category
-   * @returns {LogContext[]}
+   * @param category the category of the logger
+   * @returns the contexts whose pattern matches the category
    */
   getApplicableCurrentContexts(category: string): LogContext[] {
     return LogContextContainer.currentContext().filter(
@@ -170,81 +212,75 @@ export class LoggingManager<Record extends LogRecord = any> {
   /**
    * Check for any matching threshold overrides
    *
-   * @param category
+   * @param category the category of the logger
+   * @returns the most verbose threshold the overrides and the contexts give,
+   *   none when there is no override
    */
   determineThresholdOverride(category: string): number {
     const contexts = this.getApplicableCurrentContexts(category),
-      
-    // FIND CONFIGURED OVERRIDE LEVEL
+      // FIND CONFIGURED OVERRIDE LEVEL
       overrideThreshold = asOption(
         this.thresholdOverrides.find(([match]) =>
           isString(match) ? match === category : match.test(category)
         )
       )
-        .map(nth(1))
-        .map((level) => LevelThresholds[level as Level])
+        .map(([, level]) => LevelThresholds[level])
         .getOrNull(),
       // FIND `LogContext` OVERRIDE LEVEL
       contextThresholds = contexts
-        .filter(flow(get("thresholdLevel"), isString))
-        .map(({ thresholdLevel }) => LevelThresholds[thresholdLevel]),
-      // IF ANY OVERRIDES, GET THE MOST VERBOSE LEVEL
-      override = asOption(
-        [...contextThresholds, overrideThreshold].filter(isNumber)
-      )
-        .filter(negate(isEmpty))
-        .map((thresholds: number[]) => min(thresholds))
-        .getOrNull()
+        .filter(({ thresholdLevel }) => isString(thresholdLevel))
+        .map(({ thresholdLevel }) => LevelThresholds[thresholdLevel])
 
-    return override
+    // IF ANY OVERRIDES, GET THE MOST VERBOSE LEVEL
+    return asOption([...contextThresholds, overrideThreshold].filter(isNumber))
+      .filter(thresholds => thresholds.length > 0)
+      .map(thresholds => Math.min(...thresholds))
+      .getOrNull()
   }
-  
+
   /**
    * Set the root logging level
    *
-   * @param {LevelKind} newLevel
-   * @returns {this<Record>}
+   * @param newLevel the level below which records are dropped
+   * @returns this manager
    */
   setRootLevel(newLevel: LevelKind): this {
     this.state.rootLevel = newLevel
     return this
   }
-  
+
   /**
    * Fire a log event, eventually
    * invert this by making `Logger` an
    * `EventEmitter3` and having the `LoggingManager`
    * subscribe to `record` event
    *
-   * @param {LogRecord<Record>} record
+   * @param record the record to hand to the appenders
    * @internal
    */
-  fire(record: LogRecord<Record>) {
+  fire(record: LogRecord<Record>): void {
     const { category } = record,
       contexts = this.getApplicableCurrentContexts(category),
-      contextAppenders = contexts.flatMap(get("appenders")),
+      contextAppenders = contexts.flatMap(({ appenders }) => appenders),
       appenders = [...this.appenders, ...contextAppenders]
 
-    appenders.forEach((appender) => appender.append(record as Record))
+    appenders.forEach(appender => appender.append(record as Record))
   }
-  
+
   /**
    * Get a logger from cache, if the category
    * does not have an existing logger, then create one.
    *
-   * @param {string} categoryOrFilename
-   * @param {Partial<LoggerOptions>} inOptions
-   * @returns {Logger}
+   * @param categoryOrFile the category, or the file the logger is for
+   * @param inOptions the options of the logger
+   * @returns the logger
    */
-  getLogger(
-    categoryOrFilename: string,
-    inOptions: Partial<LoggerOptions> = {}
-  ): Logger {
-    const options = Logger.hydrateOptions(inOptions)
-    const category = Logger.interoplateCategory(categoryOrFilename, options)
+  getLogger(categoryOrFile: string, inOptions: LoggerOptions = {}): Logger {
+    const options = Logger.hydrateOptions(inOptions),
+      category = Logger.interoplateCategory(categoryOrFile, options)
 
     return asOption(category)
-      .map((category) => this.loggers.get(category))
+      .map(category => this.loggers.get(category))
       .getOrCall(() => {
         const logger = new Logger(this, category, options)
         this.loggers.set(category, logger)
@@ -256,10 +292,10 @@ export class LoggingManager<Record extends LogRecord = any> {
    * Configure the logging manager,
    * this function is additive, so simply calling
    * `configure` with a single option `rootLevel`,
-   * will not affect other options like `appenders`   *
+   * will not affect other options like `appenders`
    *
-   * @param {LoggingManagerOptions<any>} options
-   * @returns {this<Record>}
+   * @param options the options to apply
+   * @returns this manager
    */
   configure(options: LoggingManagerOptions<any>): this {
     if (Level[options?.rootLevel]) {
@@ -277,24 +313,20 @@ export class LoggingManager<Record extends LogRecord = any> {
     return this
   }
 
-  private constructor() {
-    this.configure({})
-  }
-  
+  /** The manager is the singleton `LoggingManager.get()` returns. */
+  private constructor() {}
+
   /**
    * Singleton instance
-   *
-   * @type {LoggingManager}
-   * @private
    */
   private static manager: LoggingManager
-  
+
   /**
    * Get logging manager and optionally provided
    * configuration options
    *
-   * @param {LoggingManagerOptions<Record>} options
-   * @returns {LoggingManager<Record>}
+   * @param options the options to apply
+   * @returns the logging manager
    */
   static get<Record extends LogRecord = any>(
     options: LoggingManagerOptions<Record> = null
@@ -311,13 +343,41 @@ export class LoggingManager<Record extends LogRecord = any> {
   }
 }
 
+/** The logging manager of the process. */
 export function getLoggingManager(): LoggingManager {
   return LoggingManager.get()
 }
 
-if (Option.try(() => process.env.NODE_ENV === "development").getOrElse(false)) {
-  [typeof window !== "undefined" && window, typeof global !== "undefined" && global].filter(isObject)
-    .map(target => Object.assign(target, {
+/**
+ * Get a logger from the logging manager of the process.
+ *
+ * @param category the category, or the file the logger is for
+ * @param options the options of the logger
+ * @returns the logger
+ */
+export function getLogger(
+  category: string,
+  options: LoggerOptions = {}
+): Logger {
+  return getLoggingManager().getLogger(category, options)
+}
+
+/** Whether the process runs in development, false where the host has no `process`. */
+function isDevelopment(): boolean {
+  return Option.try(() => process.env.NODE_ENV === "development").getOrElse(
+    false
+  )
+}
+
+/** Makes the logging manager reachable as `loggingManager` on the global object of the host. */
+function exposeLoggingManager(): void {
+  ;[globalThis.window, globalThis.global].filter(isObject).forEach(target =>
+    Object.assign(target, {
       loggingManager: getLoggingManager()
-    }))
+    })
+  )
+}
+
+if (isDevelopment()) {
+  exposeLoggingManager()
 }

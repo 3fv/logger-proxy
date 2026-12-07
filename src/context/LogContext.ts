@@ -1,74 +1,79 @@
-import { Appender } from "../Appender.js"
-import { Level } from "../Level.js"
-import { LogContextProvider } from "./LogContextProvider.js"
+import type { Appender } from "../Appender.js"
+import type { LevelKind } from "../Level.js"
 import { LogContextContainer } from "./LogContextContainer.js"
 
+/** What a caller sets on a `LogContext`. Every field is optional. */
+export interface LoggerContextOptions {
+  /** If specified, only categories that match will use this context. */
+  pattern?: RegExp
 
+  /** Exclusive, only use this config in context. Defaults to `false`. */
+  exclusive?: boolean
 
+  /** Threshold override level: the most verbose level the context allows. */
+  thresholdLevel?: LevelKind
+}
 
+/** The resolved context options: every field present. */
+export interface LoggerContextConfig extends Required<LoggerContextOptions> {}
 
+/** The options a context starts with: no threshold, pattern or exclusivity. */
+export function createLoggerContextDefaultOptions(): LoggerContextConfig {
+  return { exclusive: false, thresholdLevel: null, pattern: null }
+}
 
+/** Extra appenders and an optional level override for a call chain. */
 export class LogContext {
   /**
    * Threshold override level
-   *
-   * @type {Level}
    */
-  readonly thresholdLevel: Level
+  declare readonly thresholdLevel: LevelKind
 
   /**
    * If specified, only categories that match will
    * use this context
-   *
-   * @type {RegExp}
    */
-  readonly pattern: RegExp
+  declare readonly pattern: RegExp
 
   /**
    * Exclusive, only use this config in context.  Defaults to `false`
-   *
-   * @type {boolean}
    */
-  readonly exclusive: RegExp
-  
+  declare readonly exclusive: boolean
+
   /**
    * Use a logger context within
    *
-   * @param {() => Promise<T>} fn
-   * @returns {Promise<T>}
+   * @param fn the function that runs in the context
+   * @returns the promise of `fn`
    */
-  use<T = unknown>(fn: () => Promise<T>) {
+  use<T>(fn: () => Promise<T>): Promise<T> {
     return LogContextContainer.runInContext(this, fn)
   }
-  
+
   /**
    * Creates a new logger context
    *
-   * @param {Appender[]} appenders - additional appenders for the context
-   * @param {LoggerContextOptions} options -
+   * @param appenders - additional appenders for the context
+   * @param options - the context options
    */
   protected constructor(
     readonly appenders: Appender[],
     options: LoggerContextOptions
   ) {
-    Object.assign(this, {
-      exclusive: false,
-      thresholdLevel: null,
-      pattern: null,
-      ...options
-    })
+    Object.assign(this, createLoggerContextDefaultOptions(), options)
   }
 
   /**
    * Create a new logger context
    *
-   * @param {Appender[]} appenders
-   * @param {LoggerContextOptions} options
-   * @returns {LogContext}
+   * @param appenders the additional appenders for the context
+   * @param options the context options
+   * @returns the context
    */
-  static with(appenders: Appender[], options: LoggerContextOptions = {}) {
+  static with(
+    appenders: Appender[],
+    options: LoggerContextOptions = {}
+  ): LogContext {
     return new LogContext(appenders, options)
   }
 }
-
-export type LoggerContextOptions = Partial<Pick<LogContext, "pattern" | "exclusive">>

@@ -1,5 +1,5 @@
 minimumReleaseAge: 0
 
 allowBuilds:
-  electron: false
+  "@swc/core": false
   "@parcel/watcher": false
